@@ -1,5 +1,6 @@
 package br.com.pointdapizza.pedido.service;
 
+import br.com.pointdapizza.auth.entity.RoleUsuario;
 import br.com.pointdapizza.auth.entity.Usuario;
 import br.com.pointdapizza.cardapio.entity.Produto;
 import br.com.pointdapizza.cardapio.entity.ProdutoBorda;
@@ -8,20 +9,44 @@ import br.com.pointdapizza.pedido.dto.request.PedidoItemRequestDto;
 import br.com.pointdapizza.pedido.dto.request.PedidoNovoRequestDto;
 import br.com.pointdapizza.pedido.dto.response.PedidoCriadoResponseDto;
 import br.com.pointdapizza.pedido.dto.response.PedidoItemCriadoDto;
+import br.com.pointdapizza.pedido.dto.response.PedidoResponseDto;
 import br.com.pointdapizza.pedido.entity.Pedido;
 import br.com.pointdapizza.pedido.entity.PedidoItem;
 import br.com.pointdapizza.pedido.exception.PedidoException;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.TypedQuery;
 import jakarta.transaction.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 @ApplicationScoped
 public class PedidoService {
+
+    private static final Set<String> STATUS_VALIDOS = Set.of(
+        "recebido",
+        "em-producao",
+        "a-caminho",
+        "entregue",
+        "cancelado"
+    );
+
+    @Inject
+    EntityManager entityManager;
+
+    @ConfigProperty(name = "pointdapizza.timezone", defaultValue = "America/Sao_Paulo")
+    String timezone;
 
     @Transactional
     public PedidoCriadoResponseDto criarPedido(
@@ -176,8 +201,140 @@ public class PedidoService {
         return mapearResposta(pedido);
     }
 
+    @Transactional
+    public List<PedidoResponseDto> listarPedidosDoUsuario(UUID usuarioId) {
+        validarUsuarioAtivo(usuarioId);
+
+        List<Pedido> pedidos = entityManager.createQuery(
+            """
+            SELECT DISTINCT p
+            FROM Pedido p
+            LEFT JOIN FETCH p.itens
+            LEFT JOIN FETCH p.usuario
+            WHERE p.usuario.id = :usuarioId
+            ORDER BY p.criadoEm DESC, p.numeroSequencial DESC
+            """,
+            Pedido.class
+        )
+            .setParameter("usuarioId", usuarioId)
+            .getResultList();
+
+        return pedidos.stream()
+            .map(this::mapearPedidoResponse)
+            .toList();
+    }
+
+    @Transactional
+    public List<PedidoResponseDto> listarTodosPedidosAdmin(
+        UUID adminId,
+        LocalDate dataFiltro,
+        String statusFiltro
+    ) {
+        Usuario admin = validarUsuarioAtivo(adminId);
+        if (admin.role != RoleUsuario.ADMIN) {
+            throw PedidoException.permissaoNegada("Apenas administradores podem listar todos os pedidos.");
+        }
+
+        String statusNormalizado = trimToNull(statusFiltro);
+        if (statusNormalizado != null) {
+            statusNormalizado = statusNormalizado.toLowerCase(Locale.ROOT);
+            if (!STATUS_VALIDOS.contains(statusNormalizado)) {
+                throw PedidoException.campoInvalido(
+                    "Status de pedido inválido: " + statusFiltro,
+                    "status",
+                    "Valores permitidos: recebido, em-producao, a-caminho, entregue, cancelado."
+                );
+            }
+        }
+
+        ZoneId zoneId = ZoneId.of(timezone);
+        LocalDate diaAlvo = dataFiltro != null ? dataFiltro : LocalDate.now(zoneId);
+        OffsetDateTime inicioDia = diaAlvo.atStartOfDay(zoneId).toOffsetDateTime();
+        OffsetDateTime fimDia = diaAlvo.plusDays(1).atStartOfDay(zoneId).toOffsetDateTime();
+
+        String jpql = statusNormalizado != null
+            ? """
+              SELECT DISTINCT p
+              FROM Pedido p
+              LEFT JOIN FETCH p.itens
+              LEFT JOIN FETCH p.usuario
+              WHERE p.criadoEm >= :inicioDia
+                AND p.criadoEm < :fimDia
+                AND p.status = :status
+              ORDER BY p.criadoEm DESC, p.numeroSequencial DESC
+              """
+            : """
+              SELECT DISTINCT p
+              FROM Pedido p
+              LEFT JOIN FETCH p.itens
+              LEFT JOIN FETCH p.usuario
+              WHERE p.criadoEm >= :inicioDia
+                AND p.criadoEm < :fimDia
+              ORDER BY p.criadoEm DESC, p.numeroSequencial DESC
+              """;
+
+        TypedQuery<Pedido> query = entityManager.createQuery(jpql, Pedido.class)
+            .setParameter("inicioDia", inicioDia)
+            .setParameter("fimDia", fimDia);
+
+        if (statusNormalizado != null) {
+            query.setParameter("status", statusNormalizado);
+        }
+
+        return query.getResultList().stream()
+            .map(this::mapearPedidoResponse)
+            .toList();
+    }
+
+    private Usuario validarUsuarioAtivo(UUID usuarioId) {
+        if (usuarioId == null) {
+            throw PedidoException.naoAutorizado("Autenticação obrigatória para acessar os pedidos.");
+        }
+        Usuario usuario = Usuario.findById(usuarioId);
+        if (usuario == null || !usuario.ativo) {
+            throw PedidoException.naoAutorizado("Usuário não autenticado ou inativo.");
+        }
+        return usuario;
+    }
+
     private PedidoCriadoResponseDto mapearResposta(Pedido pedido) {
-        List<PedidoItemCriadoDto> itens = pedido.itens.stream()
+        return new PedidoCriadoResponseDto(
+            pedido.id,
+            pedido.numero,
+            pedido.clienteNome,
+            pedido.clienteTelefone,
+            pedido.tipoEntrega,
+            pedido.endereco,
+            pedido.formaPagamento,
+            pedido.trocoPara,
+            mapearItens(pedido),
+            pedido.total,
+            pedido.status,
+            pedido.criadoEm
+        );
+    }
+
+    private PedidoResponseDto mapearPedidoResponse(Pedido pedido) {
+        return new PedidoResponseDto(
+            pedido.id,
+            pedido.numero,
+            pedido.usuario != null ? pedido.usuario.id : null,
+            pedido.clienteNome,
+            pedido.clienteTelefone,
+            pedido.tipoEntrega,
+            pedido.endereco,
+            pedido.complemento,
+            pedido.formaPagamento,
+            pedido.trocoPara,
+            mapearItens(pedido),
+            pedido.total,
+            pedido.status,
+            pedido.criadoEm
+        );
+    }
+
+    private List<PedidoItemCriadoDto> mapearItens(Pedido pedido) {
+        return pedido.itens.stream()
             .sorted(Comparator.comparing(item -> item.ordem))
             .map(item -> {
                 List<String> opcoes = new ArrayList<>();
@@ -193,21 +350,6 @@ public class PedidoService {
                 return new PedidoItemCriadoDto(item.nome, item.quantidade, opcoes);
             })
             .toList();
-
-        return new PedidoCriadoResponseDto(
-            pedido.id,
-            pedido.numero,
-            pedido.clienteNome,
-            pedido.clienteTelefone,
-            pedido.tipoEntrega,
-            pedido.endereco,
-            pedido.formaPagamento,
-            pedido.trocoPara,
-            itens,
-            pedido.total,
-            pedido.status,
-            pedido.criadoEm
-        );
     }
 
     private String trimToNull(String valor) {

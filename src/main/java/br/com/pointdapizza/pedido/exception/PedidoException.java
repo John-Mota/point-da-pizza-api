@@ -26,4 +26,12 @@ public class PedidoException extends ApiException {
             List.of(new ErroCampoDto(campo, mensagemCampo))
         );
     }
+
+    public static PedidoException naoAutorizado(String mensagem) {
+        return new PedidoException(Response.Status.UNAUTHORIZED, mensagem);
+    }
+
+    public static PedidoException permissaoNegada(String mensagem) {
+        return new PedidoException(Response.Status.FORBIDDEN, mensagem);
+    }
 }
